@@ -92,8 +92,10 @@ def gptq_layer(X, W, bits, group_size, damp_frac=DAMP_FRAC):
     X: 校准激活 (d_col x n)；W: 权重 (d_row x d_col)。
     返回 (反量化矩阵 Wq, info dict)。
     数学骨架（arXiv:2210.17323 Algorithm 1 的固定顺序形式）：
-      H = 2XX^T -> dampening -> Cholesky 得 H^-1 -> 逐列量化并把误差
-      按 [H^-1] 的列比例反传给所有未量化列。
+      H = 2XX^T -> dampening -> 求 H^-1 -> H^-1 <- Cholesky(H^-1)^T (= 上三角 U)
+      -> 逐列量化并把误差按 U 的第 q 行反传给未量化列。
+    注意补偿方向是 U[q, q+1:] (Cholesky 因子的行), 不是 Hinv[q+1:, q] (原始逆的列):
+    后者是 Schur 补消去视角, 与论文 Algorithm 1 的冻结视角不等价 (q>=1 时差 0.1~0.3)。
     """
     d_row, d_col = W.shape
     qmax = 2 ** (bits - 1) - 1
@@ -111,6 +113,9 @@ def gptq_layer(X, W, bits, group_size, damp_frac=DAMP_FRAC):
     # 用三角求解代替显式求逆 (等价 torch.cholesky_inverse, 数值更稳):
     # 解 L Y = I 再解 L^T Hinv = Y, 得 Hinv = L^{-T} L^{-1} = Hd^{-1}
     Hinv = np.linalg.solve(L.T, np.linalg.solve(L, np.eye(d_col)))
+    # 论文 Algorithm 1 第 3 行: H^{-1} <- Cholesky(H^{-1})^T, 即上三角因子 U。
+    # numpy.linalg.cholesky 给下三角 C 使 Hinv = C C^T, 故 U = C^T 且 Hinv = U^T U。
+    U = np.linalg.cholesky(Hinv).T
     info = {"cholesky_ok": True,
             "cond_H": float(np.linalg.cond(H)),
             "cond_H_damped": float(np.linalg.cond(Hd))}
@@ -129,8 +134,10 @@ def gptq_layer(X, W, bits, group_size, damp_frac=DAMP_FRAC):
             err = w_hat_q - w[q]                     # c = ŵ_q - w_q
             w[q] = w_hat_q                           # 先落格点
             if q + 1 < d_col:
-                # 截断补偿更新：w[j>q] += err / [H^-1]_qq * [H^-1]_{j,q}
-                w[q + 1:] += (err / Hinv[q, q]) * Hinv[q + 1:, q]
+                # 论文 Alg.1: w[j>q] -= err / [H^-1]_qq * [H^-1]_{q,j}, 其中 H^-1 已被
+                # 替换为上三角 U; 故补偿方向是 U 的第 q 行 (不是 Hinv 的第 q 列)。
+                # 数值上 U[q,q:]/U[q,q] 恰等于逐步 SM 更新后逆的第 q 行/[对角]。
+                w[q + 1:] += (err / U[q, q]) * U[q, q + 1:]
     return Wq, info
 
 
