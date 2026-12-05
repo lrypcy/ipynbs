@@ -108,8 +108,9 @@ def gptq_layer(X, W, bits, group_size, damp_frac=DAMP_FRAC):
         L = np.linalg.cholesky(Hd)
     except np.linalg.LinAlgError:
         return None, {"cholesky_ok": False}
-    Li = np.linalg.inv(L)
-    M = Li.T @ Li                                    # 即 Hd^{-1}
+    # 用三角求解代替显式求逆 (等价 torch.cholesky_inverse, 数值更稳):
+    # 解 L Y = I 再解 L^T Hinv = Y, 得 Hinv = L^{-T} L^{-1} = Hd^{-1}
+    Hinv = np.linalg.solve(L.T, np.linalg.solve(L, np.eye(d_col)))
     info = {"cholesky_ok": True,
             "cond_H": float(np.linalg.cond(H)),
             "cond_H_damped": float(np.linalg.cond(Hd))}
@@ -129,7 +130,7 @@ def gptq_layer(X, W, bits, group_size, damp_frac=DAMP_FRAC):
             w[q] = w_hat_q                           # 先落格点
             if q + 1 < d_col:
                 # 截断补偿更新：w[j>q] += err / [H^-1]_qq * [H^-1]_{j,q}
-                w[q + 1:] += (err / M[q, q]) * M[q + 1:, q]
+                w[q + 1:] += (err / Hinv[q, q]) * Hinv[q + 1:, q]
     return Wq, info
 
 
